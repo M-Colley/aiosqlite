@@ -2,8 +2,10 @@
 # Licensed under the MIT license
 
 import asyncio
+import logging
 import sqlite3
 import sys
+from contextvars import ContextVar
 from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
@@ -535,3 +537,62 @@ class SmokeTest(IsolatedAsyncioTestCase):
         loop.close()
 
         db.stop()
+
+    async def test_contextvar_logging(self):
+        request_id: ContextVar[str] = ContextVar("request_id", default="unset")
+        seen_ids: list[str] = []
+
+        class ContextCaptureHandler(logging.Handler):
+            def emit(self, record):
+                seen_ids.append(request_id.get())
+
+        logger = logging.getLogger("aiosqlite")
+        original_level = logger.level
+        handler = ContextCaptureHandler()
+        handler.setLevel(logging.DEBUG)
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(handler)
+        try:
+            token = request_id.set("req-123")
+            try:
+                async with aiosqlite.connect(":memory:") as db:
+                    await db.execute("select 1")
+            finally:
+                request_id.reset(token)
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(original_level)
+
+        self.assertTrue(seen_ids)
+        self.assertTrue(all(val == "req-123" for val in seen_ids), seen_ids)
+
+    async def test_contextvar_callbacks_and_isolation(self):
+        request_id: ContextVar[str] = ContextVar("request_id", default="unset")
+
+        def read_and_mutate_ctx():
+            val = request_id.get()
+            request_id.set("mutated")
+            return val
+
+        async with aiosqlite.connect(":memory:") as db:
+            await db.create_function("get_ctx", 0, read_and_mutate_ctx)
+
+            async def worker(label: str) -> str:
+                token = request_id.set(label)
+                try:
+                    async with db.execute("select get_ctx()") as cursor:
+                        row = await cursor.fetchone()
+                    self.assertEqual(request_id.get(), label)
+                    assert row is not None
+                    return row[0]
+                finally:
+                    request_id.reset(token)
+
+            res1, res2 = await asyncio.gather(worker("task-1"), worker("task-2"))
+            self.assertEqual(res1, "task-1")
+            self.assertEqual(res2, "task-2")
+
+            async with db.execute("select get_ctx()") as cursor:
+                row = await cursor.fetchone()
+            assert row is not None
+            self.assertEqual(row[0], "unset")
