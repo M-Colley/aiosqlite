@@ -184,9 +184,14 @@ class Connection:
         await self.close()
 
     @contextmanager
-    async def cursor(self) -> Cursor:
+    async def cursor(
+        self, factory: Optional[Callable[[sqlite3.Connection], sqlite3.Cursor]] = None
+    ) -> Cursor:
         """Create an aiosqlite cursor wrapping a sqlite3 cursor object."""
-        return Cursor(self, await self._execute(self._conn.cursor))
+        args: tuple[Callable[[sqlite3.Connection], sqlite3.Cursor], ...] = ()
+        if factory is not None:
+            args = (factory,)
+        return Cursor(self, await self._execute(self._conn.cursor, *args))
 
     async def commit(self) -> None:
         """Commit the current transaction."""

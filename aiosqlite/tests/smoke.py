@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import current_thread, Thread
 from unittest import IsolatedAsyncioTestCase, SkipTest
 from unittest.mock import patch
 
@@ -535,3 +535,49 @@ class SmokeTest(IsolatedAsyncioTestCase):
         loop.close()
 
         db.stop()
+
+    async def test_cursor_factory(self):
+        caller_thread = current_thread()
+        factory_threads = []
+
+        class CustomCursor(sqlite3.Cursor):
+            def __init__(self, conn):
+                factory_threads.append(current_thread())
+                super().__init__(conn)
+
+            def fetchone(self):
+                row = super().fetchone()
+                if row is None:
+                    return None
+                return {"value": row[0]}
+
+        def callable_factory(conn):
+            return CustomCursor(conn)
+
+        async with aiosqlite.connect(":memory:") as db:
+            cursor = await db.cursor(factory=CustomCursor)
+            self.assertIsInstance(cursor._cursor, CustomCursor)
+            await cursor.execute("select 1")
+            self.assertEqual(await cursor.fetchone(), {"value": 1})
+            await cursor.close()
+
+            async with db.cursor(callable_factory) as cursor:
+                self.assertIsInstance(cursor._cursor, CustomCursor)
+                await cursor.execute("select 2")
+                self.assertEqual(await cursor.fetchone(), {"value": 2})
+
+        self.assertEqual(len(factory_threads), 2)
+        for thread in factory_threads:
+            self.assertNotEqual(thread, caller_thread)
+
+    async def test_cursor_factory_preserves_custom_connection_default(self):
+        class CustomCursor(sqlite3.Cursor):
+            pass
+
+        class CustomConnection(sqlite3.Connection):
+            def cursor(self, factory=CustomCursor):
+                return super().cursor(factory)
+
+        async with aiosqlite.connect(":memory:", factory=CustomConnection) as db:
+            async with db.cursor() as cursor:
+                self.assertIsInstance(cursor._cursor, CustomCursor)
